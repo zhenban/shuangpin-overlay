@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.4 (2026-12-01)
 
 - A hidden chart lets clicks through again; clicking where it was no longer brings it back
 - Holding Backspace is followed key by key, so the hints no longer get out of step
