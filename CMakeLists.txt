@@ -44,6 +44,7 @@ configure_file(src/config.h.in config.h @ONLY)
 add_library(shuangpin-core STATIC
     src/composition.cpp
     src/composition.h
+    src/inputmethodfocus.h
     src/key.h
     src/keyboardlayout.h
     src/pinyin.cpp
@@ -56,6 +57,8 @@ add_library(shuangpin-core STATIC
     src/schemelibrary.h
     src/typingtracker.cpp
     src/typingtracker.h
+    src/visibilitymachine.cpp
+    src/visibilitymachine.h
     src/visibilitypolicy.cpp
     src/visibilitypolicy.h)
 target_include_directories(shuangpin-core PUBLIC src)

@@ -20,7 +20,9 @@ namespace {
 
 constexpr int kFadeInMs = 120;
 constexpr int kFadeOutMs = 300;
-constexpr int kVisibilityCheckMs = 500;
+constexpr int kSyncMs = 250;
+// One notch of a mouse wheel; touchpads send it in small pieces.
+constexpr int kWheelStep = 120;
 
 } // namespace
 
@@ -30,23 +32,32 @@ OverlayWindow::OverlayWindow(const SchemeLibrary &schemes, QWidget *parent)
     , m_tracker(&m_composition)
     , m_stats(PracticeStats::defaultFilePath())
 {
+    m_clock.start();
     setWindowTitle(QGuiApplication::applicationDisplayName());
     setWindowFlags(Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::WindowDoesNotAcceptFocus);
     setAttribute(Qt::WA_TranslucentBackground);
     setAttribute(Qt::WA_ShowWithoutActivating);
-
+    setMouseTracking(true); // hovering holds the chart
     m_theme = ChartTheme::fromPalette(palette());
-    m_clock.start();
 
+    // The parts, before anything is connected, so that nothing can reach a
+    // part that is not there yet.
     m_inputMethod = new InputMethodWatcher(m_settings.inputMethodNames(), this);
-    connect(m_inputMethod, &InputMethodWatcher::activeChanged, this, &OverlayWindow::checkVisibility);
-    connect(m_inputMethod, &InputMethodWatcher::fcitxProfileChanged, this, &OverlayWindow::chooseScheme);
-
     m_keyboard = new KeyboardMonitor(this);
-    connect(m_keyboard, &KeyboardMonitor::keyEvent, this, &OverlayWindow::onKey);
-    connect(m_keyboard, &KeyboardMonitor::availabilityChanged, this, &OverlayWindow::checkVisibility);
+    chooseScheme(); // sets the size, which the placement needs
+    m_placement = WindowPlacement::create(this, &m_settings, [this](bool moving) {
+        m_visibility.setHeld(VisibilityMachine::Hold::Drag, moving, now());
+    });
 
-    connect(&m_composition, &Composition::changed, this, qOverload<>(&QWidget::update));
+    connect(m_inputMethod, &InputMethodWatcher::activeChanged, this, &OverlayWindow::sync);
+    connect(m_inputMethod, &InputMethodWatcher::fcitxProfileChanged, this, &OverlayWindow::chooseScheme);
+    connect(m_keyboard, &KeyboardMonitor::keyEvent, this, &OverlayWindow::onKey);
+    connect(m_keyboard, &KeyboardMonitor::availabilityChanged, this, &OverlayWindow::sync);
+
+    connect(&m_composition, &Composition::changed, this, [this] {
+        m_visibility.setPending(m_composition.isPending(), now());
+        update();
+    });
     connect(&m_composition, &Composition::finalTimed, &m_stats, &PracticeStats::addFinalTime);
     connect(&m_composition, &Composition::slipFound, &m_stats, &PracticeStats::addSlip);
     connect(&m_highlights, &KeyHighlights::changed, this, qOverload<>(&QWidget::update));
@@ -57,29 +68,20 @@ OverlayWindow::OverlayWindow(const SchemeLibrary &schemes, QWidget *parent)
         update();
     });
     connect(&m_fade, &QVariantAnimation::finished, this, [this] {
-        if (!m_shown) {
-            repaint(); // wipe the picture before clicks start passing through
-            setClickThrough(true);
-        }
+        if (m_visible <= 0.0)
+            m_visibility.fadeOutFinished();
     });
+    connect(&m_visibility, &VisibilityMachine::stateChanged, this, &OverlayWindow::showState);
 
-    m_stuckTimer.setSingleShot(true);
-    m_stuckTimer.setInterval(VisibilityPolicy::stuckDelayMs);
-    connect(&m_stuckTimer, &QTimer::timeout, this, [this] {
-        if (m_settings.onlyWhenStuck() && m_composition.isPending())
-            setShown(true);
-    });
-
-    connect(&m_visibilityTimer, &QTimer::timeout, this, &OverlayWindow::checkVisibility);
-    m_visibilityTimer.start(kVisibilityCheckMs);
-
-    chooseScheme();
-    m_placement = WindowPlacement::create(this, &m_settings);
+    applySettings();
+    connect(&m_syncTimer, &QTimer::timeout, this, &OverlayWindow::sync);
+    m_syncTimer.start(kSyncMs);
+    sync();
 }
 
 OverlayWindow::~OverlayWindow() = default;
 
-// --- scheme -----------------------------------------------------------------
+// --- scheme and settings ----------------------------------------------------
 
 void OverlayWindow::chooseScheme()
 {
@@ -100,87 +102,89 @@ void OverlayWindow::chooseScheme()
 void OverlayWindow::applySize()
 {
     setFixedSize(ChartPainter::size(m_composition.scheme(), m_settings.scale()));
-    if (m_placement)
+    if (m_placement) // not yet while the constructor picks the first scheme
         m_placement->sizeChanged();
+}
+
+void OverlayWindow::applySettings()
+{
+    m_visibility.setIdleLimit(m_settings.idleSeconds() * 1000, now());
+    m_visibility.setOnlyWhenStuck(m_settings.onlyWhenStuck(), now());
 }
 
 // --- keyboard ---------------------------------------------------------------
 
 void OverlayWindow::onKey(const Key &key, bool pressed)
 {
-    const bool onChart = key.kind == Key::Kind::Character && m_composition.scheme().isKey(key.character);
+    const bool character = key.kind == Key::Kind::Character;
     if (!pressed) {
         m_tracker.keyReleased(key);
-        if (onChart)
-            m_highlights.release(key.character);
+        if (character)
+            m_highlights.release(key.character); // even if the scheme changed meanwhile
         return;
     }
 
-    if (key.kind != Key::Kind::Modifier)
-        activity();
-    bool active = m_inputMethod->isShuangpinActive();
-    if (!active && onChart)
-        active = m_inputMethod->refresh(); // it may have been switched on a moment ago
+    const bool onChart = character && m_composition.scheme().isKey(key.character);
+    bool active = shuangpinActive();
+    if (!active && onChart) {
+        // It may have been switched on a moment ago.
+        m_focus.report(m_inputMethod->refresh(), QGuiApplication::focusWindow() != nullptr, now());
+        active = m_focus.isShuangpinActive();
+    }
 
-    const bool typed = m_tracker.keyPressed(key, m_clock.elapsed(), active);
+    const bool typed = m_tracker.keyPressed(key, now(), active);
     if (onChart)
         m_highlights.press(key.character);
 
-    if (m_settings.onlyWhenStuck() && m_composition.isPending())
-        m_stuckTimer.start();
-    else
-        m_stuckTimer.stop();
-    if (typed && VisibilityPolicy::showOnKey(facts()))
-        setShown(true);
-}
-
-void OverlayWindow::activity()
-{
-    m_lastActivityMs = m_clock.elapsed();
+    if (key.kind == Key::Kind::Modifier || key.kind == Key::Kind::Ignored)
+        return; // not typing
+    m_visibility.setShuangpinActive(active, now());
+    m_visibility.keyPressed(typed, now());
 }
 
 // --- showing and hiding -----------------------------------------------------
 
-bool OverlayWindow::hasFocus() const
+bool OverlayWindow::shuangpinActive()
 {
-    return QGuiApplication::focusWindow() != nullptr;
+    m_focus.report(m_inputMethod->isShuangpinActive(), QGuiApplication::focusWindow() != nullptr, now());
+    return m_focus.isShuangpinActive();
 }
 
-VisibilityPolicy::Facts OverlayWindow::facts() const
+void OverlayWindow::sync()
 {
-    VisibilityPolicy::Facts facts;
-    facts.shown = m_shown;
-    facts.keyboardAvailable = m_keyboard->isAvailable();
-    // A click on the chart can move the keyboard focus to it, and then the
-    // input method reports on the chart instead of on the window being
-    // typed in. What it said before the click still stands.
-    facts.shuangpinActive = hasFocus() ? m_activeElsewhere : m_inputMethod->isShuangpinActive();
-    facts.pending = m_composition.isPending();
-    facts.held = m_menuOpen || underMouse() || (m_placement && m_placement->isDragging());
-    facts.onlyWhenStuck = m_settings.onlyWhenStuck();
-    facts.idleMs = m_clock.elapsed() - m_lastActivityMs;
-    facts.idleLimitMs = m_settings.idleSeconds() * 1000;
-    return facts;
-}
-
-void OverlayWindow::checkVisibility()
-{
-    if (!hasFocus())
-        m_activeElsewhere = m_inputMethod->isShuangpinActive();
-    if (!m_inputMethod->isShuangpinActive())
+    const bool active = shuangpinActive();
+    if (!active)
         m_tracker.inputMethodLeft();
-    setShown(VisibilityPolicy::shouldBeShown(facts()));
+    m_visibility.setKeyboardAvailable(m_keyboard->isAvailable(), now());
+    m_visibility.setShuangpinActive(active, now());
+    m_visibility.tick(now());
 }
 
-void OverlayWindow::setShown(bool shown)
+void OverlayWindow::showState(VisibilityMachine::State state)
 {
-    if (m_shown == shown)
-        return;
-    m_shown = shown;
-    if (shown)
+    switch (state) {
+    case VisibilityMachine::State::Shown:
         setClickThrough(false);
+        fadeTo(1.0);
+        break;
+    case VisibilityMachine::State::FadingOut:
+        fadeTo(0.0); // still takes clicks: it can be caught on its way out
+        break;
+    case VisibilityMachine::State::Hidden:
+        m_placement->cancelDrag();
+        // The input region, like the picture, takes effect when the surface
+        // is next committed, so set it first and let the wiping repaint
+        // carry both. Set afterwards, it would wait for the next picture,
+        // and the hidden chart would go on catching clicks.
+        setClickThrough(true);
+        repaint();
+        break;
+    }
+}
+
+void OverlayWindow::fadeTo(qreal target)
+{
     const qreal from = m_visible;
-    const qreal target = shown ? 1.0 : 0.0;
     m_fade.stop();
     {
         // A finished animation still sits at the end of its last run, and
@@ -189,7 +193,7 @@ void OverlayWindow::setShown(bool shown)
         const QSignalBlocker blocker(&m_fade);
         m_fade.setStartValue(from);
         m_fade.setEndValue(target);
-        m_fade.setDuration(qMax(1, int((shown ? kFadeInMs : kFadeOutMs) * qAbs(target - from))));
+        m_fade.setDuration(qMax(1, int((target > from ? kFadeInMs : kFadeOutMs) * qAbs(target - from))));
     }
     m_fade.start();
 }
@@ -243,51 +247,60 @@ void OverlayWindow::changeEvent(QEvent *event)
     QWidget::changeEvent(event);
 }
 
-// --- mouse ------------------------------------------------------------------
+// --- pointer ----------------------------------------------------------------
 
-// Handling the chart counts as using it: the idle time starts again, so it
-// does not vanish in the hand or the moment it is let go.
-
-void OverlayWindow::mousePressEvent(QMouseEvent *event)
+bool OverlayWindow::event(QEvent *event)
 {
-    activity();
-    // Caught while fading out: it takes clicks until it is gone, so it can
-    // be picked up then, and should come back.
-    setShown(true);
-    if (event->button() == Qt::LeftButton)
-        m_placement->beginDrag(event);
-}
-
-void OverlayWindow::mouseMoveEvent(QMouseEvent *event)
-{
-    activity();
-    m_placement->drag(event);
-}
-
-void OverlayWindow::enterEvent(QEnterEvent *event)
-{
-    activity(); // also the end of a move done by the window manager
-    m_placement->pointerEntered();
-    QWidget::enterEvent(event);
-}
-
-void OverlayWindow::leaveEvent(QEvent *event)
-{
-    activity(); // also the start of a move done by the window manager
-    QWidget::leaveEvent(event);
-}
-
-void OverlayWindow::mouseReleaseEvent(QMouseEvent *event)
-{
-    activity();
-    if (event->button() == Qt::LeftButton)
-        m_placement->endDrag();
+    using Hold = VisibilityMachine::Hold;
+    switch (event->type()) {
+    case QEvent::MouseButtonPress:
+        m_focus.chartPressed(now());
+        m_visibility.pointerPressed(now());
+        m_placement->pointerEvent(event);
+        return true;
+    case QEvent::MouseMove: {
+        // A chart that appears under a resting pointer is entered, and may
+        // be sent a move to the same place; only real motion is hovering.
+        const QPoint position = static_cast<QMouseEvent *>(event)->position().toPoint();
+        if (position != m_lastPointer) {
+            m_lastPointer = position;
+            m_visibility.pointerMoved(now());
+            m_visibility.setHeld(Hold::Hover, true, now());
+        }
+        m_placement->pointerEvent(event);
+        return true;
+    }
+    case QEvent::MouseButtonRelease:
+        m_visibility.pointerMoved(now());
+        m_placement->pointerEvent(event);
+        return true;
+    case QEvent::Enter:
+        m_lastPointer = static_cast<QEnterEvent *>(event)->position().toPoint();
+        m_placement->pointerEvent(event);
+        break;
+    case QEvent::Leave:
+        m_visibility.setHeld(Hold::Hover, false, now());
+        m_placement->pointerEvent(event);
+        break;
+    default:
+        break;
+    }
+    return QWidget::event(event);
 }
 
 void OverlayWindow::wheelEvent(QWheelEvent *event)
 {
-    activity();
-    const int steps = event->angleDelta().y() > 0 ? 1 : -1;
+    // Horizontal scrolling and the end of a touchpad scroll come with no
+    // vertical movement at all.
+    const int delta = event->angleDelta().y();
+    if (delta == 0)
+        return;
+    m_visibility.pointerMoved(now());
+    m_wheelDelta += delta;
+    const int steps = m_wheelDelta / kWheelStep;
+    if (steps == 0)
+        return;
+    m_wheelDelta -= steps * kWheelStep;
     if (event->modifiers() & Qt::ControlModifier) {
         m_settings.stepScale(steps);
         applySize();
@@ -299,6 +312,9 @@ void OverlayWindow::wheelEvent(QWheelEvent *event)
 
 void OverlayWindow::contextMenuEvent(QContextMenuEvent *event)
 {
+    using Hold = VisibilityMachine::Hold;
+    m_placement->cancelDrag(); // the menu takes the button's release
+
     OverlayMenu::Context context;
     context.settings = &m_settings;
     context.stats = &m_stats;
@@ -310,12 +326,11 @@ void OverlayWindow::contextMenuEvent(QContextMenuEvent *event)
     OverlayMenu menu(context, this);
     connect(&menu, &OverlayMenu::schemeChoiceChanged, this, &OverlayWindow::chooseScheme);
     connect(&menu, &OverlayMenu::settingsChanged, this, [this] {
-        activity(); // a changed timeout should count from now
+        applySettings();
         update();
     });
 
-    m_menuOpen = true;
+    m_visibility.setHeld(Hold::Menu, true, now());
     menu.exec(event->globalPos());
-    m_menuOpen = false;
-    activity();
+    m_visibility.setHeld(Hold::Menu, false, now());
 }

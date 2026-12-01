@@ -12,13 +12,50 @@
 #include <QLockFile>
 #include <QPainter>
 #include <QPixmap>
+#include <QSocketNotifier>
 #include <QStandardPaths>
 #include <QTextStream>
 #include <QTranslator>
 
+#include <csignal>
+#include <sys/socket.h>
+#include <unistd.h>
+
 namespace {
 
 constexpr qreal kExportScale = 2.0;
+
+int g_signalPipe[2] = {-1, -1};
+
+void onTerminate(int)
+{
+    const char byte = 0;
+    [[maybe_unused]] const ssize_t written = ::write(g_signalPipe[0], &byte, 1);
+}
+
+/// Logging out ends the session's programs with SIGTERM, which would skip
+/// every destructor, and with them the last practice figures. Turn it into
+/// an ordinary quit instead. Only a write is safe in a signal handler, so
+/// the handler writes to a socket the event loop watches.
+void quitOnTerminate(QCoreApplication *app)
+{
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, g_signalPipe) != 0)
+        return;
+    auto *notifier = new QSocketNotifier(g_signalPipe[1], QSocketNotifier::Read, app);
+    QObject::connect(notifier, &QSocketNotifier::activated, app, [notifier] {
+        char byte;
+        [[maybe_unused]] const ssize_t read = ::read(g_signalPipe[1], &byte, 1);
+        notifier->setEnabled(false);
+        QCoreApplication::quit();
+    });
+    struct sigaction action = {};
+    action.sa_handler = onTerminate;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_RESTART;
+    ::sigaction(SIGTERM, &action, nullptr);
+    ::sigaction(SIGINT, &action, nullptr);
+    ::sigaction(SIGHUP, &action, nullptr);
+}
 constexpr QChar kExportBackspace = u'<';
 
 int listSchemes(const SchemeLibrary &schemes)
@@ -128,6 +165,7 @@ int main(int argc, char *argv[])
         return 0;
     }
 
+    quitOnTerminate(&app);
     OverlayWindow window(schemes);
     window.show();
     return app.exec();

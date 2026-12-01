@@ -5,10 +5,12 @@
 
 #include <QHash>
 #include <QObject>
+#include <QSet>
 #include <QString>
 #include <QTimer>
 
 class QSocketNotifier;
+struct input_event;
 
 /// Reports key presses from every keyboard, whichever window has focus.
 ///
@@ -36,13 +38,18 @@ private:
     struct Device {
         int fd = -1;
         QSocketNotifier *notifier = nullptr;
+        QSet<int> down;       ///< keys pressed and not yet released
+        bool dropped = false; ///< events were lost; waiting to resync
     };
 
     static Key classify(int code);
 
     void scan();
     void read(const QString &path);
-    void close(const QString &path);
+    void handle(Device &device, const input_event &event);
+    void resync(Device &device);
+    /// @p announce: report keys still held as released.
+    void close(const QString &path, bool announce);
 
     QHash<QString, Device> m_devices;
     QTimer m_rescan;

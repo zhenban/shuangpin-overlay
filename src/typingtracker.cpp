@@ -12,6 +12,8 @@ bool TypingTracker::keyPressed(const Key &key, qint64 timeMs, bool shuangpinActi
         m_modifiersDown.insert(key.code);
         return false;
     }
+    if (key.kind == Key::Kind::Paging || key.kind == Key::Kind::Ignored)
+        return false;
     if (!shuangpinActive) {
         m_composition->reset();
         return false;

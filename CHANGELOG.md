@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- A hidden chart lets clicks through again; clicking where it was no longer brings it back
+- Holding Backspace is followed key by key, so the hints no longer get out of step
+- Paging through candidates (`-`, `=`, Page Up/Down, arrows up and down) no longer ends the syllable;
+  volume, media and function keys are ignored
+- A keyboard unplugged with a key held no longer stops the chart from following
+- A drag interrupted by the menu, Alt+Tab or the like no longer leaves the chart stuck
+- A pointer resting where the chart appears no longer keeps it on screen
+- "Hide: never" now also holds for a half-typed syllable
+- Scrolling on a touchpad changes transparency and size smoothly, and sideways scrolling no longer does
+- Answers from Fcitx5 that arrive out of order, or fail, no longer hide the chart by mistake
+- Practice statistics are saved when the session ends
+- Overlay mode follows the chart to another screen
+
 ## 0.1.3 (2026-11-20)
 
 - Overlay mode: dragging is smooth, at the display's frame rate

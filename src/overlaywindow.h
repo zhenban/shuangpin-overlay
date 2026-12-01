@@ -3,13 +3,14 @@
 
 #include "chartpainter.h"
 #include "composition.h"
+#include "inputmethodfocus.h"
 #include "key.h"
 #include "keyhighlights.h"
 #include "practicestats.h"
 #include "schemelibrary.h"
 #include "settings.h"
 #include "typingtracker.h"
-#include "visibilitypolicy.h"
+#include "visibilitymachine.h"
 
 #include <QElapsedTimer>
 #include <QTimer>
@@ -27,11 +28,12 @@ class WindowPlacement;
 ///
 ///  - KeyboardMonitor and InputMethodWatcher report what happens outside
 ///  - TypingTracker and Composition follow what is being typed
-///  - VisibilityPolicy decides when the chart is on screen
+///  - VisibilityMachine decides when the chart is on screen
 ///  - WindowPlacement puts it there, ChartPainter draws it
 ///
-/// What is left here is presentation: fading in and out, the mouse, and
-/// turning the current state into a picture.
+/// What is left here is passing events on, and presentation: fading in and
+/// out, letting clicks through, and turning the current state into a
+/// picture.
 class OverlayWindow : public QWidget
 {
     Q_OBJECT
@@ -41,48 +43,46 @@ public:
 
 protected:
     void paintEvent(QPaintEvent *event) override;
-    void mousePressEvent(QMouseEvent *event) override;
-    void mouseMoveEvent(QMouseEvent *event) override;
-    void mouseReleaseEvent(QMouseEvent *event) override;
+    bool event(QEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
     void contextMenuEvent(QContextMenuEvent *event) override;
     void changeEvent(QEvent *event) override;
-    void enterEvent(QEnterEvent *event) override;
-    void leaveEvent(QEvent *event) override;
 
 private:
+    qint64 now() const { return m_clock.elapsed(); }
+
     void onKey(const Key &key, bool pressed);
     void chooseScheme();
     void applySize();
-    void activity();
+    void applySettings();
 
-    bool hasFocus() const;
-    VisibilityPolicy::Facts facts() const;
-    void checkVisibility();
-    void setShown(bool shown);
+    /// Whether Shuangpin is on where the typing goes, not in the chart.
+    bool shuangpinActive();
+    /// Brings the state machine up to date with the world and the clock.
+    void sync();
+    void showState(VisibilityMachine::State state);
+    void fadeTo(qreal target);
     void setClickThrough(bool on);
 
     ChartState chartState() const;
 
+    QElapsedTimer m_clock;
     Settings m_settings;
     SchemeLibrary m_schemes;
     Composition m_composition;
     TypingTracker m_tracker;
     PracticeStats m_stats;
     KeyHighlights m_highlights;
+    VisibilityMachine m_visibility;
+    InputMethodFocus m_focus;
     KeyboardMonitor *m_keyboard = nullptr;
     InputMethodWatcher *m_inputMethod = nullptr;
     std::unique_ptr<WindowPlacement> m_placement;
     ChartTheme m_theme;
 
-    QElapsedTimer m_clock;
-    qint64 m_lastActivityMs = 0;
-    bool m_menuOpen = false;
-    bool m_activeElsewhere = false; // Shuangpin was on where the typing goes
-
-    bool m_shown = true;
     qreal m_visible = 1.0; // 0 hidden .. 1 shown, animated
     QVariantAnimation m_fade;
-    QTimer m_visibilityTimer;
-    QTimer m_stuckTimer;
+    QTimer m_syncTimer;
+    int m_wheelDelta = 0;  // scrolled but not yet a whole step
+    QPoint m_lastPointer;  // where the pointer was last seen on the chart
 };

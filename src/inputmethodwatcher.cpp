@@ -34,6 +34,13 @@ QDBusMessage call()
     return QDBusMessage::createMethodCall(kService, kPath, kInterface, kMethod);
 }
 
+/// Without Fcitx5 nothing can be known, and Shuangpin counts as active.
+/// Other failures, such as a slow reply, say nothing new.
+bool fcitxAbsent(const QDBusError &error)
+{
+    return error.type() == QDBusError::ServiceUnknown;
+}
+
 } // namespace
 
 InputMethodWatcher::InputMethodWatcher(const QStringList &names, QObject *parent)
@@ -48,10 +55,17 @@ InputMethodWatcher::InputMethodWatcher(const QStringList &names, QObject *parent
         if (QDir(directory).exists())
             watched << directory;
     }
-    if (!watched.isEmpty()) {
-        auto *watcher = new QFileSystemWatcher(watched, this);
-        connect(watcher, &QFileSystemWatcher::directoryChanged, this, &InputMethodWatcher::readProfile);
-    }
+    // The parent is watched too, so that a configuration Fcitx5 creates
+    // later is still noticed.
+    watched << QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+    auto *watcher = new QFileSystemWatcher(watched, this);
+    connect(watcher, &QFileSystemWatcher::directoryChanged, this, [this, watcher, config] {
+        for (const QString &directory : {config, config + QStringLiteral("/conf")}) {
+            if (QDir(directory).exists() && !watcher->directories().contains(directory))
+                watcher->addPath(directory);
+        }
+        readProfile();
+    });
 
     connect(&m_timer, &QTimer::timeout, this, &InputMethodWatcher::poll);
     m_timer.start(kPollMs);
@@ -60,21 +74,31 @@ InputMethodWatcher::InputMethodWatcher(const QStringList &names, QObject *parent
 
 bool InputMethodWatcher::refresh()
 {
+    // Polls still on their way were asked before this; their answers are
+    // older and must not overwrite it.
+    m_answered = ++m_asked;
     const QDBusMessage reply = QDBusConnection::sessionBus().call(call(), QDBus::Block, kBlockingTimeoutMs);
     if (reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty())
         setActive(matches(reply.arguments().constFirst().toString()));
-    else
+    else if (fcitxAbsent(QDBusError(reply)))
         setActive(true);
     return m_active;
 }
 
 void InputMethodWatcher::poll()
 {
+    const quint64 asked = ++m_asked;
     auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(call(), kPollMs), this);
-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *finished) {
-        const QDBusPendingReply<QString> reply = *finished;
-        setActive(reply.isError() ? true : matches(reply.value()));
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, asked](QDBusPendingCallWatcher *finished) {
         finished->deleteLater();
+        if (asked < m_answered)
+            return; // a newer answer is already in
+        m_answered = asked;
+        const QDBusPendingReply<QString> reply = *finished;
+        if (!reply.isError())
+            setActive(matches(reply.value()));
+        else if (fcitxAbsent(reply.error()))
+            setActive(true);
     });
 }
 

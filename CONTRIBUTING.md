@@ -19,6 +19,8 @@ ctest --test-dir build --output-on-failure
 | `src/composition.*` | The composition in progress; finds slips and times finals |
 | `src/typingtracker.*` | Turns key presses into edits of the composition |
 | `src/visibilitypolicy.*` | The rules for when the chart is on screen |
+| `src/visibilitymachine.*` | The chart's visibility as a state machine: every event in, one state out |
+| `src/inputmethodfocus.h` | Sets aside input method answers that are about the chart itself |
 | `src/practicestats.*` | The practice figures and their file |
 | `src/keyboardmonitor.*` | Reads key presses from `/dev/input` |
 | `src/inputmethodwatcher.*` | Asks Fcitx5 for the active input method and scheme |

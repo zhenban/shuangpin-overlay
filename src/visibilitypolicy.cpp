@@ -26,11 +26,13 @@ bool VisibilityPolicy::shouldBeShown(const Facts &facts)
         return true;
     if (!facts.shuangpinActive)
         return false;
+    if (facts.idleLimitMs <= 0 && !facts.onlyWhenStuck)
+        return true; // "never hide"
     if (facts.pending)
         return facts.idleMs <= qMax(kPendingMinimumMs, facts.idleLimitMs * kPendingFactor);
     if (facts.onlyWhenStuck)
         return facts.idleMs <= kStuckLingerMs;
-    return facts.idleLimitMs <= 0 || facts.idleMs <= facts.idleLimitMs;
+    return facts.idleMs <= facts.idleLimitMs;
 }
 
 bool VisibilityPolicy::showOnKey(const Facts &facts)

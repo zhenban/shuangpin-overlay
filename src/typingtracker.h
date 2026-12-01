@@ -8,8 +8,9 @@
 
 /// Turns raw key presses into edits of a Composition.
 ///
-/// Letters typed on their own extend it, Backspace shortens it and every
-/// other key ends it, as does a letter typed with a modifier held (a
+/// Letters typed on their own extend it, Backspace shortens it, paging
+/// through candidates and keys unrelated to typing leave it alone, and
+/// every other key ends it, as does a letter typed with a modifier held (a
 /// shortcut, or a capital the input method passes straight through).
 /// Nothing is tracked while the Shuangpin input method is not the active
 /// one.

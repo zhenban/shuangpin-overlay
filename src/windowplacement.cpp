@@ -6,6 +6,7 @@
 
 #include <QPixmap>
 #include <QStyleHints>
+#include <QTimer>
 #include <QGuiApplication>
 #include <QLoggingCategory>
 #include <QMouseEvent>
@@ -36,25 +37,56 @@ Q_LOGGING_CATEGORY(lcPlacement, "shuangpin.placement", QtInfoMsg)
 class ManagedPlacement : public WindowPlacement
 {
 public:
-    explicit ManagedPlacement(QWidget *widget)
-        : m_widget(widget)
+    ManagedPlacement(QWidget *widget, MovingChanged movingChanged)
+        : WindowPlacement(std::move(movingChanged))
+        , m_widget(widget)
     {
+        m_giveUp.setSingleShot(true);
+        m_giveUp.setInterval(kLongestMoveMs);
+        QObject::connect(&m_giveUp, &QTimer::timeout, widget, [this] { setMoving(false); });
     }
 
-    void beginDrag(QMouseEvent *) override
+    void pointerEvent(QEvent *event) override
     {
-        if (QWindow *window = m_widget->windowHandle())
-            m_moving = window->startSystemMove();
+        switch (event->type()) {
+        case QEvent::MouseButtonPress:
+            if (static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton) {
+                QWindow *window = m_widget->windowHandle();
+                if (window && window->startSystemMove()) {
+                    setMoving(true);
+                    m_giveUp.start();
+                }
+            }
+            break;
+        case QEvent::MouseMove:
+            // A move made by the window manager ends without a release
+            // reaching us. Any of these is a sign that it is over.
+            if (static_cast<QMouseEvent *>(event)->buttons() == Qt::NoButton)
+                cancelDrag();
+            break;
+        case QEvent::MouseButtonRelease:
+        case QEvent::Enter:
+            cancelDrag();
+            break;
+        default:
+            break;
+        }
     }
-    void drag(QMouseEvent *) override {}
-    void endDrag() override { m_moving = false; }
-    bool isDragging() const override { return m_moving; }
-    void pointerEntered() override { m_moving = false; }
+
+    void cancelDrag() override
+    {
+        m_giveUp.stop();
+        setMoving(false);
+    }
+
     void sizeChanged() override {}
 
 private:
+    // In case no sign of the end ever comes.
+    static constexpr int kLongestMoveMs = 60000;
+
     QWidget *m_widget;
-    bool m_moving = false; // handed to the window manager, not heard back yet
+    QTimer m_giveUp;
 };
 
 #ifdef HAVE_LAYER_SHELL
@@ -172,8 +204,10 @@ private:
 class LayerShellPlacement : public WindowPlacement
 {
 public:
-    LayerShellPlacement(QWidget *widget, Settings *settings, LayerShellQt::Window *layer)
-        : m_widget(widget)
+    LayerShellPlacement(QWidget *widget, Settings *settings, LayerShellQt::Window *layer,
+                        MovingChanged movingChanged)
+        : WindowPlacement(std::move(movingChanged))
+        , m_widget(widget)
         , m_settings(settings)
         , m_layer(layer)
         , m_area(widget->screen()->geometry().size())
@@ -190,56 +224,66 @@ public:
         // plays on a transparent pixel and not on the first drag.
         m_standIn = std::make_unique<DragStandIn>(widget->size());
 
-        measureArea();
-        QObject::connect(widget->screen(), &QScreen::geometryChanged, widget, [this] { measureArea(); });
+        followScreen(widget->screen());
+        QObject::connect(widget->windowHandle(), &QWindow::screenChanged, widget,
+                         [this](QScreen *screen) { followScreen(screen); });
     }
 
-    void beginDrag(QMouseEvent *event) override
+    void pointerEvent(QEvent *event) override
     {
-        m_dragging = true;
-        m_dragOrigin = event->position();
-        m_dragTarget = m_position;
-    }
-
-    void drag(QMouseEvent *event) override
-    {
-        if (!m_dragging)
-            return;
-        // The chart does not move during the drag, so every position is
-        // relative to where it began.
-        const QPoint delta = (event->position() - m_dragOrigin).toPoint();
-        if (!m_moved && delta.manhattanLength() < QGuiApplication::styleHints()->startDragDistance())
-            return; // a click, not a drag
-        m_dragTarget = bounded(m_position + delta);
-        if (!m_moved) {
-            // Swap the chart for its picture: both at once, so that neither
-            // a gap nor both of them show.
-            m_moved = true;
-            m_standIn->showPicture(m_widget->grab(), m_dragTarget);
-            m_standingIn = true;
-            m_widget->repaint();
-        } else {
-            m_standIn->moveTo(m_dragTarget);
+        switch (event->type()) {
+        case QEvent::MouseButtonPress: {
+            const auto *mouse = static_cast<QMouseEvent *>(event);
+            if (mouse->button() != Qt::LeftButton)
+                return;
+            cancelDrag(); // a press during a drag: the last release was lost
+            m_pressed = true;
+            m_dragOrigin = mouse->position();
+            m_dragTarget = m_position;
+            break;
+        }
+        case QEvent::MouseMove: {
+            const auto *mouse = static_cast<QMouseEvent *>(event);
+            if (!m_pressed)
+                return;
+            if (!(mouse->buttons() & Qt::LeftButton)) {
+                cancelDrag(); // the release went somewhere else
+                return;
+            }
+            drag(mouse->position());
+            break;
+        }
+        case QEvent::MouseButtonRelease:
+            if (static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton)
+                cancelDrag();
+            break;
+        default:
+            break;
         }
     }
 
-    void endDrag() override
+    /// Also the normal end of a drag: the chart is put down where it is.
+    void cancelDrag() override
     {
-        if (!m_dragging)
+        if (!m_pressed)
             return;
-        m_dragging = false;
+        m_pressed = false;
         if (m_moved) {
-            // And back, the chart now in the new place.
+            // Back from the picture to the chart, now in the new place.
             m_moved = false;
             m_standingIn = false;
             moveTo(m_dragTarget);
             m_widget->repaint();
             m_standIn->clear();
+            m_settings->setPosition(m_position);
+            if (m_areaChanged) {
+                m_areaChanged = false;
+                place();
+            }
         }
-        m_settings->setPosition(m_position);
+        setMoving(false);
     }
 
-    bool isDragging() const override { return m_dragging; }
     bool drawsElsewhere() const override { return m_standingIn; }
 
     void sizeChanged() override
@@ -249,6 +293,27 @@ public:
     }
 
 private:
+    void drag(QPointF position)
+    {
+        // The chart does not move during the drag, so every position is
+        // relative to where it began.
+        const QPoint delta = (position - m_dragOrigin).toPoint();
+        if (!m_moved && delta.manhattanLength() < QGuiApplication::styleHints()->startDragDistance())
+            return; // a click, not a drag
+        m_dragTarget = bounded(m_position + delta);
+        if (!m_moved) {
+            // Swap the chart for its picture: both at once, so that neither
+            // a gap nor both of them show.
+            m_moved = true;
+            setMoving(true);
+            m_standIn->showPicture(m_widget->grab(), m_dragTarget);
+            m_standingIn = true;
+            m_widget->repaint();
+        } else {
+            m_standIn->moveTo(m_dragTarget);
+        }
+    }
+
     /// Where the user left it, or bottom centre the first time.
     void place()
     {
@@ -257,12 +322,26 @@ private:
         moveTo(m_settings->position().value_or(initial));
     }
 
+    /// Measures the free area on @p screen now and whenever it changes.
+    void followScreen(QScreen *screen)
+    {
+        QObject::disconnect(m_screenConnection);
+        if (!screen)
+            return;
+        m_screenConnection =
+            QObject::connect(screen, &QScreen::geometryChanged, m_widget, [this] { measureArea(); });
+        measureArea();
+    }
+
     void measureArea()
     {
         m_probe.reset(new AreaProbe([this](QSize area) {
             qCDebug(lcPlacement) << "area free of panels:" << area;
             m_area = area;
-            place();
+            if (m_moved)
+                m_areaChanged = true; // not under the user's hand; after the drag
+            else
+                place();
             m_probe.release()->deleteLater(); // we are inside its paint event
         }));
     }
@@ -289,7 +368,9 @@ private:
     QSize m_area; // what panels leave free; margins are measured inside it
     std::unique_ptr<AreaProbe> m_probe;
     QPoint m_position;
-    bool m_dragging = false;
+    QMetaObject::Connection m_screenConnection;
+    bool m_areaChanged = false; // measured again during a drag
+    bool m_pressed = false;     // the left button went down on the chart
     QPointF m_dragOrigin;
     QPoint m_dragTarget;
     bool m_moved = false; // this press has become a drag
@@ -316,14 +397,29 @@ LayerShellQt::Window *layerShellWindow(QWidget *widget)
 
 } // namespace
 
-std::unique_ptr<WindowPlacement> WindowPlacement::create(QWidget *widget, Settings *settings)
+WindowPlacement::WindowPlacement(MovingChanged movingChanged)
+    : m_movingChanged(std::move(movingChanged))
+{
+}
+
+void WindowPlacement::setMoving(bool moving)
+{
+    if (m_moving == moving)
+        return;
+    m_moving = moving;
+    if (m_movingChanged)
+        m_movingChanged(moving);
+}
+
+std::unique_ptr<WindowPlacement> WindowPlacement::create(QWidget *widget, Settings *settings,
+                                                         MovingChanged movingChanged)
 {
 #ifdef HAVE_LAYER_SHELL
     LayerShellQt::Window *layer = settings->overlaySurface() ? layerShellWindow(widget) : nullptr;
     if (layer)
-        return std::make_unique<LayerShellPlacement>(widget, settings, layer);
+        return std::make_unique<LayerShellPlacement>(widget, settings, layer, std::move(movingChanged));
 #else
     Q_UNUSED(settings)
 #endif
-    return std::make_unique<ManagedPlacement>(widget);
+    return std::make_unique<ManagedPlacement>(widget, std::move(movingChanged));
 }

@@ -51,6 +51,44 @@ Key KeyboardMonitor::classify(int code)
     case KEY_BACKSPACE:
         key.kind = Key::Kind::Backspace;
         return key;
+    // Fcitx5's default keys for the candidate list.
+    case KEY_MINUS:
+    case KEY_EQUAL:
+    case KEY_PAGEUP:
+    case KEY_PAGEDOWN:
+    case KEY_UP:
+    case KEY_DOWN:
+        key.kind = Key::Kind::Paging;
+        return key;
+    // Keys that commit, cancel or type something else.
+    case KEY_ESC:
+    case KEY_TAB:
+    case KEY_ENTER:
+    case KEY_KPENTER:
+    case KEY_SPACE:
+    case KEY_GRAVE:
+    case KEY_LEFTBRACE:
+    case KEY_RIGHTBRACE:
+    case KEY_BACKSLASH:
+    case KEY_APOSTROPHE:
+    case KEY_SEMICOLON: // when the scheme does not use it
+    case KEY_COMMA:
+    case KEY_DOT:
+    case KEY_SLASH:
+    case KEY_CAPSLOCK:
+    case KEY_LEFT:
+    case KEY_RIGHT:
+    case KEY_HOME:
+    case KEY_END:
+    case KEY_INSERT:
+    case KEY_DELETE:
+    case KEY_KPASTERISK:
+    case KEY_KPMINUS:
+    case KEY_KPPLUS:
+    case KEY_KPSLASH:
+    case KEY_KPDOT:
+        key.kind = Key::Kind::Other;
+        return key;
     case KEY_LEFTCTRL:
     case KEY_RIGHTCTRL:
     case KEY_LEFTALT:
@@ -73,7 +111,9 @@ Key KeyboardMonitor::classify(int code)
             return key;
         }
     }
-    return key;
+    if ((code >= KEY_1 && code <= KEY_0) || (code >= KEY_KP7 && code <= KEY_KP0))
+        key.kind = Key::Kind::Other; // digits choose a candidate
+    return key; // Ignored
 }
 
 KeyboardMonitor::KeyboardMonitor(QObject *parent)
@@ -98,7 +138,7 @@ KeyboardMonitor::~KeyboardMonitor()
 {
     const QStringList paths = m_devices.keys();
     for (const QString &path : paths)
-        close(path);
+        close(path, false); // whoever listens may be going away too
 }
 
 void KeyboardMonitor::scan()
@@ -119,7 +159,10 @@ void KeyboardMonitor::scan()
         }
         auto *notifier = new QSocketNotifier(fd, QSocketNotifier::Read, this);
         connect(notifier, &QSocketNotifier::activated, this, [this, path] { read(path); });
-        m_devices.insert(path, {fd, notifier});
+        Device device;
+        device.fd = fd;
+        device.notifier = notifier;
+        m_devices.insert(path, device);
     }
     if (wasAvailable != isAvailable())
         Q_EMIT availabilityChanged();
@@ -135,7 +178,7 @@ void KeyboardMonitor::read(const QString &path)
             if (errno == EINTR)
                 continue;
             if (errno != EAGAIN) { // unplugged, or Bluetooth went away
-                close(path);
+                close(path, true);
                 if (!isAvailable())
                     Q_EMIT availabilityChanged();
             }
@@ -145,17 +188,72 @@ void KeyboardMonitor::read(const QString &path)
             return;
         const int count = int(bytes / sizeof(input_event));
         for (int i = 0; i < count; ++i) {
-            const input_event &event = events[i];
-            // value 2 is auto-repeat; codes from BTN_MISC up are buttons.
-            if (event.type == EV_KEY && event.code < BTN_MISC && event.value != 2)
-                Q_EMIT keyEvent(classify(event.code), event.value == 1);
+            const auto device = m_devices.find(path);
+            if (device == m_devices.end())
+                return; // closed while handling an event
+            handle(*device, events[i]);
         }
     }
 }
 
-void KeyboardMonitor::close(const QString &path)
+void KeyboardMonitor::handle(Device &device, const input_event &event)
+{
+    if (event.type == EV_SYN) {
+        if (event.code == SYN_DROPPED) {
+            // The kernel's buffer overflowed: events were lost. Ignore the
+            // rest of this report, then ask which keys are really down.
+            device.dropped = true;
+        } else if (event.code == SYN_REPORT && device.dropped) {
+            device.dropped = false;
+            resync(device);
+        }
+        return;
+    }
+    // Codes from BTN_MISC up are buttons.
+    if (event.type != EV_KEY || event.code >= BTN_MISC || device.dropped)
+        return;
+    const Key key = classify(event.code);
+    switch (event.value) {
+    case 1:
+        device.down.insert(event.code);
+        Q_EMIT keyEvent(key, true);
+        break;
+    case 0:
+        device.down.remove(event.code);
+        Q_EMIT keyEvent(key, false);
+        break;
+    case 2: // auto-repeat: the input method acts on it too, as on a press
+        if (key.kind != Key::Kind::Modifier)
+            Q_EMIT keyEvent(key, true);
+        break;
+    default:
+        break;
+    }
+}
+
+void KeyboardMonitor::resync(Device &device)
+{
+    unsigned long bits[KEY_MAX / (sizeof(unsigned long) * 8) + 1] = {};
+    if (ioctl(device.fd, EVIOCGKEY(sizeof(bits)), bits) < 0)
+        return;
+    const QSet<int> down = device.down;
+    for (const int code : down) {
+        if (!testBit(bits, code)) {
+            device.down.remove(code);
+            Q_EMIT keyEvent(classify(code), false);
+        }
+    }
+}
+
+void KeyboardMonitor::close(const QString &path, bool announce)
 {
     const Device device = m_devices.take(path);
+    // Keys held on a keyboard that went away will never be released:
+    // say so, or a Shift would stay down for ever.
+    if (announce) {
+        for (const int code : device.down)
+            Q_EMIT keyEvent(classify(code), false);
+    }
     if (device.notifier) {
         device.notifier->setEnabled(false);
         device.notifier->deleteLater();

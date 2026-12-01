@@ -44,6 +44,15 @@ private Q_SLOTS:
         QVERIFY(m_composition.isEmpty());
     }
 
+    void pagingThroughCandidatesKeepsIt()
+    {
+        type("vsg");
+        QVERIFY(!press(key(Key::Kind::Paging)));
+        QVERIFY(!press(key(Key::Kind::Ignored))); // the volume, say
+        QCOMPARE(m_composition.keys(), QStringLiteral("vsg"));
+        QVERIFY(m_composition.isPending());
+    }
+
     void keysTheSchemeDoesNotUseEndIt()
     {
         type("vs");

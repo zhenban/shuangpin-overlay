@@ -49,6 +49,10 @@ private Q_SLOTS:
         facts.idleMs = 61000;
         QVERIFY(!shouldBeShown(facts));
 
+        facts.idleLimitMs = 0; // "never" means never, half a syllable or not
+        facts.idleMs = 3600000;
+        QVERIFY(shouldBeShown(facts));
+
         facts.idleLimitMs = 30000; // six times the limit when that is longer
         facts.idleMs = 170000;
         QVERIFY(shouldBeShown(facts));

@@ -40,6 +40,8 @@ private:
 
     QStringList m_names;
     bool m_active = true;
+    quint64 m_asked = 0;    ///< questions sent, numbered
+    quint64 m_answered = 0; ///< the newest question answered
     QString m_profile;
     QTimer m_timer;
 };
